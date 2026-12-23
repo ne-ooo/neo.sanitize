@@ -17,7 +17,6 @@ import { mergeOptions, readOwnOption, snapshotOptions } from '../config/options.
 import type { ResolvedSanitizeOptions } from '../config/options.js'
 import { BASIC_SCHEMA, RELAXED_SCHEMA, STRICT_SCHEMA } from '../config/schemas.js'
 import {
-  consumeAndSerializeHTML,
   parseHTMLContextWithRuntime,
   resolveDOMRuntime,
   serializeHTML,
@@ -26,7 +25,7 @@ import {
   isCustomElementNameNormalized,
   isDangerousTagNormalized,
 } from '../validators/tags.js'
-import { validateAttributeNormalized } from '../validators/attributes.js'
+import { resolveAttributeValueNormalized } from '../validators/attributes.js'
 import type { AttributeValidationPolicy } from '../validators/attributes.js'
 import { isForeignNamespace, sanitizeMXSS } from '../validators/mxss.js'
 import {
@@ -46,6 +45,7 @@ import {
   getLastChild,
   getNextSibling,
   getNodeType,
+  getNodeValue,
   getOwnerDocument,
   getParentNode,
   hasReliableDOMSiblingTraversal,
@@ -76,6 +76,9 @@ const EMPTY_OPTIONS: StringSanitizeOptions = Object.freeze({})
 const PREFLIGHT_VOID_TAGS = new Set(
   'area base br col embed hr img input link meta param source track wbr'.split(' ')
 )
+const RUNTIME_SERIALIZE_TAGS = new Set(
+  'basefont bgsound keygen noembed plaintext xmp'.split(' ')
+)
 const P_ENDING_TAGS = new Set(
   'address article aside blockquote div dl fieldset footer form h1 h2 h3 h4 h5 h6 header hgroup hr main nav ol p pre section table ul'.split(' ')
 )
@@ -85,6 +88,7 @@ interface SanitizationPolicy {
   config: ResolvedSanitizeOptions
   allowedTags: ReadonlySet<string>
   attributes: AttributeValidationPolicy
+  canDirectSerialize: boolean
 }
 
 interface TraversalBudget {
@@ -109,8 +113,10 @@ const COMPILED_CONFIGS = new WeakSet<object>()
  * Some DOM shims expose childNodes but return null from nextSibling. Detect
  * that contract violation once per parent and use a bounded local snapshot.
  */
-function createChildCursor(parent: Node): ChildCursor {
-  const child = getFirstChild(parent)
+function createChildCursorFromFirst(
+  parent: Node,
+  child: ChildNode | null
+): ChildCursor {
   if (hasReliableDOMSiblingTraversal()) {
     return { child, fallbackChildren: undefined, fallbackIndex: -1 }
   }
@@ -128,6 +134,10 @@ function createChildCursor(parent: Node): ChildCursor {
   }
 
   return { child, fallbackChildren: undefined, fallbackIndex: -1 }
+}
+
+function createChildCursor(parent: Node): ChildCursor {
+  return createChildCursorFromFirst(parent, getFirstChild(parent))
 }
 
 function advanceChildCursor(cursor: ChildCursor, child: ChildNode): void {
@@ -149,15 +159,27 @@ function getPolicy(config: ResolvedSanitizeOptions): SanitizationPolicy {
     allowedAttributes.set(tagName, new Set(attributes))
   }
 
+  const allowedTags = new Set(config.allowedTags)
+  let canDirectSerialize = !config.allowCustomElements
+  if (canDirectSerialize) {
+    for (const tag of RUNTIME_SERIALIZE_TAGS) {
+      if (allowedTags.has(tag)) {
+        canDirectSerialize = false
+        break
+      }
+    }
+  }
+
   const policy: SanitizationPolicy = {
     config,
-    allowedTags: new Set(config.allowedTags),
+    allowedTags,
     attributes: {
       forbiddenAttributes: new Set(config.forbiddenAttributes),
       allowAllAttributes: new Set(config.allowAllAttributes),
       allowedAttributes,
       allowedProtocols: new Set(config.allowedProtocols),
     },
+    canDirectSerialize,
   }
   POLICY_CACHE.set(config, policy)
   return policy
@@ -302,12 +324,12 @@ function isRejectedElementName(
 
 function isCustomizedBuiltIn(
   element: Element,
-  attributes: NamedNodeMap,
+  attributeCount: number,
   config: ResolvedSanitizeOptions
 ): boolean {
   return (
     !config.allowCustomElements &&
-    getAttributeMapLength(attributes) > 0 &&
+    attributeCount > 0 &&
     hasElementAttribute(element, 'is')
   )
 }
@@ -383,6 +405,33 @@ function sanitizeWithPolicy(
   )
 }
 
+function parseSourceContext(
+  processedHtml: string,
+  dom: DOMRuntime,
+  insertionContext: HTMLInsertionContext,
+  trustedHTML: TrustedHTMLAdapter | undefined,
+  reuseInertDocument: boolean
+): HTMLElement | null {
+  try {
+    return parseHTMLContextWithRuntime(
+      processedHtml,
+      dom,
+      insertionContext,
+      trustedHTML,
+      reuseInertDocument
+    )
+  } catch (cause) {
+    if (trustedHTML) {
+      if (cause instanceof TrustedTypesIntegrationError) throw cause
+      throw new TrustedTypesIntegrationError(
+        'Trusted Types protected parsing failed.',
+        { cause }
+      )
+    }
+    return null
+  }
+}
+
 function sanitizeWithResolvedDOM(
   processedHtml: string,
   policy: SanitizationPolicy,
@@ -398,46 +447,23 @@ function sanitizeWithResolvedDOM(
     !hooks?.onAttribute &&
     !hooks?.afterSanitize
 
+  const parsedSource = parseSourceContext(
+    processedHtml,
+    dom,
+    config.insertionContext,
+    trustedHTML,
+    useDirectStringPath && policy.canDirectSerialize
+  )
+  if (!parsedSource) {
+    return config.returnString ? '' : createDocumentFragment(dom.document)
+  }
+
   if (useDirectStringPath) {
-    let parsedSource: HTMLElement
-    try {
-      parsedSource = parseHTMLContextWithRuntime(
-        processedHtml,
-        dom,
-        config.insertionContext,
-        trustedHTML
-      )
-    } catch (cause) {
-      if (trustedHTML) {
-        if (cause instanceof TrustedTypesIntegrationError) throw cause
-        throw new TrustedTypesIntegrationError(
-          'Trusted Types protected parsing failed.',
-          { cause }
-        )
-      }
-      return ''
+    if (policy.canDirectSerialize) {
+      return serializeSanitizedTree(parsedSource, policy) ?? ''
     }
     if (!sanitizeNodeInPlace(parsedSource, policy)) return ''
     return getElementHTML(parsedSource)
-  }
-
-  let parsedSource: HTMLElement
-  try {
-    parsedSource = parseHTMLContextWithRuntime(
-      processedHtml,
-      dom,
-      config.insertionContext,
-      trustedHTML
-    )
-  } catch (cause) {
-    if (trustedHTML) {
-      if (cause instanceof TrustedTypesIntegrationError) throw cause
-      throw new TrustedTypesIntegrationError(
-        'Trusted Types protected parsing failed.',
-        { cause }
-      )
-    }
-    return config.returnString ? '' : createDocumentFragment(dom.document)
   }
 
   // User hooks run only in this pass.
@@ -468,12 +494,11 @@ function sanitizeWithResolvedDOM(
 
   if (hooks?.onElement || hooks?.onAttribute || hooks?.afterSanitize) {
     // Hooks can change nodes that the first traversal already processed. This
-    // pass has no hooks, so every current element and attribute is revalidated.
-    const revalidated = sanitizeNode(finalFragment, policy, undefined, dom.document)
-    if (!revalidated) {
+    // pass has no hooks, so every current element and attribute is revalidated
+    // in place to preserve returned fragment identity and event listeners.
+    if (!sanitizeNodeInPlace(finalFragment, policy)) {
       return config.returnString ? '' : createDocumentFragment(dom.document)
     }
-    finalFragment = revalidated
   }
 
   let stabilizedSerialization: string | undefined
@@ -485,14 +510,7 @@ function sanitizeWithResolvedDOM(
   }
 
   if (!config.returnString) return finalFragment
-  if (stabilizedSerialization !== undefined) return stabilizedSerialization
-
-  const hooksCanRetainNodes = Boolean(
-    hooks?.onElement || hooks?.onAttribute || hooks?.afterSanitize
-  )
-  return hooksCanRetainNodes
-    ? serializeHTML(finalFragment)
-    : consumeAndSerializeHTML(finalFragment)
+  return stabilizedSerialization ?? serializeHTML(finalFragment)
 }
 
 /**
@@ -505,6 +523,9 @@ function exceedsMarkupDepth(
   maximumDepth: number,
   insertionContext: HTMLInsertionContext
 ): boolean {
+  let index = html.indexOf('<')
+  if (index === -1) return false
+
   const openTags: Array<{
     name: string
     foreign: boolean
@@ -512,7 +533,6 @@ function exceedsMarkupDepth(
   }> = []
   let trackedDepth = 0
   let openHTMLSelectTags = 0
-  let index = 0
 
   const popOpenTag = (): void => {
     const frame = openTags.pop()
@@ -554,17 +574,17 @@ function exceedsMarkupDepth(
       continue
     }
 
-    const nextCharacter = html[tagStart + 1] ?? ''
-    if (nextCharacter === '!' || nextCharacter === '?') {
+    const nextCode = html.charCodeAt(tagStart + 1)
+    if (nextCode === 33 || nextCode === 63) {
       const commentEnd = html.indexOf('>', tagStart + 2)
       if (commentEnd === -1) return false
       index = commentEnd + 1
       continue
     }
 
-    const closingTag = nextCharacter === '/'
+    const closingTag = nextCode === 47
     const nameStart = tagStart + (closingTag ? 2 : 1)
-    if (!isASCIIAlpha(html[nameStart] ?? '')) {
+    if (!isASCIIAlphaCode(html.charCodeAt(nameStart))) {
       if (closingTag) {
         const commentEnd = html.indexOf('>', nameStart)
         if (commentEnd === -1) return false
@@ -575,8 +595,11 @@ function exceedsMarkupDepth(
       continue
     }
 
-    let cursor = nameStart
-    while (cursor < html.length && !isHTMLTagNameDelimiter(html[cursor] ?? '')) {
+    let cursor = nameStart + 1
+    while (
+      cursor < html.length &&
+      !isHTMLTagNameDelimiterCode(html.charCodeAt(cursor))
+    ) {
       cursor++
     }
 
@@ -691,32 +714,40 @@ const PREFLIGHT_RAW_TEXT_TAGS = new Set(
   'iframe noembed noframes plaintext script style textarea title xmp'.split(' ')
 )
 
-function isASCIIAlpha(character: string): boolean {
-  const code = character.charCodeAt(0)
+function isASCIIAlphaCode(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
 }
 
-function isASCIIWhitespace(character: string): boolean {
+function isASCIIWhitespaceCode(code: number): boolean {
   return (
-    character === ' ' ||
-    character === '\t' ||
-    character === '\n' ||
-    character === '\f' ||
-    character === '\r'
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 12 ||
+    code === 13
   )
 }
 
-function isHTMLTagNameDelimiter(character: string): boolean {
-  return character === '/' || character === '>' || isASCIIWhitespace(character)
+function isHTMLTagNameDelimiterCode(code: number): boolean {
+  return code === 47 || code === 62 || isASCIIWhitespaceCode(code)
 }
 
 function asciiLowercase(value: string): string {
-  let result = ''
-  for (const character of value) {
-    const code = character.charCodeAt(0)
-    result += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : character
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index)
+    if (code >= 65 && code <= 90) {
+      let result = value.slice(0, index) + String.fromCharCode(code + 32)
+      for (let next = index + 1; next < value.length; next++) {
+        const nextCode = value.charCodeAt(next)
+        result +=
+          nextCode >= 65 && nextCode <= 90
+            ? String.fromCharCode(nextCode + 32)
+            : value[next]
+      }
+      return result
+    }
   }
-  return result
+  return value
 }
 
 /** Find a tag's closing bracket with HTML-compatible attribute states. */
@@ -724,48 +755,48 @@ function findTagEnd(html: string, start: number): number {
   let state = 0
 
   for (let index = start; index < html.length; index++) {
-    const character = html[index] ?? ''
+    const code = html.charCodeAt(index)
 
     if (state === 4) {
-      if (character === '"') state = 7
+      if (code === 34) state = 7
       continue
     }
     if (state === 5) {
-      if (character === "'") state = 7
+      if (code === 39) state = 7
       continue
     }
     if (state === 6) {
-      if (isASCIIWhitespace(character)) state = 0
-      else if (character === '>') return index + 1
+      if (isASCIIWhitespaceCode(code)) state = 0
+      else if (code === 62) return index + 1
       continue
     }
     if (state === 1) {
-      if (isASCIIWhitespace(character)) state = 2
-      else if (character === '/') state = 8
-      else if (character === '=') state = 3
-      else if (character === '>') return index + 1
+      if (isASCIIWhitespaceCode(code)) state = 2
+      else if (code === 47) state = 8
+      else if (code === 61) state = 3
+      else if (code === 62) return index + 1
       continue
     }
     if (state === 2) {
-      if (isASCIIWhitespace(character)) continue
-      if (character === '/') state = 8
-      else if (character === '=') state = 3
-      else if (character === '>') return index + 1
+      if (isASCIIWhitespaceCode(code)) continue
+      if (code === 47) state = 8
+      else if (code === 61) state = 3
+      else if (code === 62) return index + 1
       else state = 1
       continue
     }
     if (state === 3) {
-      if (isASCIIWhitespace(character)) continue
-      if (character === '"') state = 4
-      else if (character === "'") state = 5
-      else if (character === '>') return index + 1
+      if (isASCIIWhitespaceCode(code)) continue
+      if (code === 34) state = 4
+      else if (code === 39) state = 5
+      else if (code === 62) return index + 1
       else state = 6
       continue
     }
     if (state === 7) {
-      if (isASCIIWhitespace(character)) state = 0
-      else if (character === '/') state = 8
-      else if (character === '>') return index + 1
+      if (isASCIIWhitespaceCode(code)) state = 0
+      else if (code === 47) state = 8
+      else if (code === 62) return index + 1
       else {
         state = 0
         index--
@@ -773,15 +804,15 @@ function findTagEnd(html: string, start: number): number {
       continue
     }
     if (state === 8) {
-      if (character === '>') return index + 1
+      if (code === 62) return index + 1
       state = 0
-      if (!isASCIIWhitespace(character)) index--
+      if (!isASCIIWhitespaceCode(code)) index--
       continue
     }
 
-    if (isASCIIWhitespace(character)) continue
-    if (character === '/') state = 8
-    else if (character === '>') return index + 1
+    if (isASCIIWhitespaceCode(code)) continue
+    if (code === 47) state = 8
+    else if (code === 62) return index + 1
     else state = 1
   }
 
@@ -791,8 +822,9 @@ function findTagEnd(html: string, start: number): number {
 /** Return the position after a real HTML comment terminator. */
 function findCommentEnd(html: string, start: number): number {
   const contentStart = start + 4
-  if (html[contentStart] === '>') return contentStart + 1
-  if (html[contentStart] === '-' && html[contentStart + 1] === '>') {
+  const firstCode = html.charCodeAt(contentStart)
+  if (firstCode === 62) return contentStart + 1
+  if (firstCode === 45 && html.charCodeAt(contentStart + 1) === 62) {
     return contentStart + 2
   }
 
@@ -812,13 +844,16 @@ function findRawTextEnd(html: string, start: number, tagName: string): number | 
     if (candidate === -1) return null
 
     const nameStart = candidate + 2
-    if (!isASCIIAlpha(html[nameStart] ?? '')) {
+    if (!isASCIIAlphaCode(html.charCodeAt(nameStart))) {
       searchStart = nameStart
       continue
     }
 
-    let nameEnd = nameStart
-    while (nameEnd < html.length && !isHTMLTagNameDelimiter(html[nameEnd] ?? '')) {
+    let nameEnd = nameStart + 1
+    while (
+      nameEnd < html.length &&
+      !isHTMLTagNameDelimiterCode(html.charCodeAt(nameEnd))
+    ) {
       nameEnd++
     }
 
@@ -852,12 +887,12 @@ function findScriptTextEnd(html: string, start: number): number | null {
       continue
     }
 
-    if (html[index] !== '<') {
+    if (html.charCodeAt(index) !== 60) {
       index++
       continue
     }
 
-    const closingTag = html[index + 1] === '/'
+    const closingTag = html.charCodeAt(index + 1) === 47
     const nameStart = index + (closingTag ? 2 : 1)
     const nameEnd = findMatchingTagNameEnd(html, nameStart, 'script')
     if (nameEnd === -1) {
@@ -888,35 +923,174 @@ function findMatchingTagNameEnd(
   nameStart: number,
   expectedName: string
 ): number {
-  if (!isASCIIAlpha(html[nameStart] ?? '')) return -1
+  if (!isASCIIAlphaCode(html.charCodeAt(nameStart))) return -1
 
   const nameEnd = nameStart + expectedName.length
-  return isHTMLTagNameDelimiter(html[nameEnd] ?? '') &&
+  return isHTMLTagNameDelimiterCode(html.charCodeAt(nameEnd)) &&
     asciiLowercase(html.slice(nameStart, nameEnd)) === expectedName
     ? nameEnd
     : -1
 }
 
-/**
- * Sanitize a DOM node and its descendants.
- */
-function sanitizeNode(
-  node: Node,
-  policy: SanitizationPolicy,
-  hooks: SanitizeHooks | undefined,
-  outputDocument: Document
-): DocumentFragment | null {
-  if (!hooks && isDocumentFragment(node)) {
-    if (!sanitizeNodeInPlace(node, policy)) return null
-    return node
+/** Escape HTML text or double-quoted attribute values per WHATWG HTML §13.3. */
+function escapeHTML(value: string, isAttribute: boolean): string {
+  let result = ''
+  let lastIndex = 0
+  const length = value.length
+
+  for (let index = 0; index < length; index++) {
+    const code = value.charCodeAt(index)
+    let entity: string | undefined
+    if (code === 38) entity = '&amp;'
+    else if (code === 160) entity = '&nbsp;'
+    else if (code === 60) entity = '&lt;'
+    else if (code === 62) entity = '&gt;'
+    else if (isAttribute && code === 34) entity = '&quot;'
+
+    if (entity) {
+      if (lastIndex !== index) result += value.slice(lastIndex, index)
+      result += entity
+      lastIndex = index + 1
+    }
   }
 
-  return buildSanitizedFragment(node, policy, hooks, outputDocument)
+  if (lastIndex === 0) return value
+  return lastIndex < length ? result + value.slice(lastIndex) : result
 }
 
 /**
- * Sanitize in place. Rebuild only denied subtrees that must retain children.
- * A shared budget prevents rebuilt descendants from being counted twice.
+ * Sanitize and serialize a parsed DOM subtree directly to HTML without mutating
+ * or cloning DOM nodes.
+ */
+function serializeSanitizedTree(
+  node: Node,
+  policy: SanitizationPolicy
+): string | null {
+  const config = policy.config
+  const reliableSiblings = hasReliableDOMSiblingTraversal()
+  let visitedNodes = 0
+  let output = ''
+
+  const stack: Array<
+    ChildCursor & {
+      depth: number
+      closingTag: string
+    }
+  > = [
+    {
+      ...createChildCursor(node),
+      depth: 1,
+      closingTag: '',
+    },
+  ]
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]
+    if (!frame) break
+
+    const child = frame.child
+    if (!child) {
+      if (frame.closingTag) output += frame.closingTag
+      stack.pop()
+      continue
+    }
+    advanceChildCursor(frame, child)
+
+    visitedNodes++
+    if (visitedNodes > config.maxDOMNodes) return null
+
+    const nodeType = getNodeType(child)
+    if (nodeType === ELEMENT_NODE) {
+      const element = child as Element
+      if (frame.depth > config.maxDOMDepth) return null
+
+      const localName = getElementLocalName(element)
+      const tagName = localName.toLowerCase()
+      if (
+        isForeignNamespace(element, tagName) ||
+        isRejectedElementName(tagName, config)
+      ) {
+        continue
+      }
+
+      const attributes = getElementAttributes(element)
+      const attributeCount = getAttributeMapLength(attributes)
+      if (isCustomizedBuiltIn(element, attributeCount, config)) {
+        continue
+      }
+
+      if (config.stripTags || !policy.allowedTags.has(tagName)) {
+        if (config.stripTags || config.keepTextContent) {
+          const firstChild = getFirstChild(element)
+          if (firstChild) {
+            stack.push({
+              ...createChildCursorFromFirst(element, firstChild),
+              depth: frame.depth + 1,
+              closingTag: '',
+            })
+          }
+        }
+        continue
+      }
+
+      output += '<' + localName
+      for (let index = 0; index < attributeCount; index++) {
+        const attr = getAttributeAt(attributes, index)
+        if (!attr) break
+        const sourceAttrName = getAttributeName(attr)
+        const attrName = sourceAttrName.toLowerCase()
+        const attrValue = getAttributeValue(attr)
+        const resolved = resolveAttributeValueNormalized(
+          tagName,
+          attrName,
+          attrValue,
+          config,
+          policy.attributes
+        )
+        if (resolved !== null) {
+          output +=
+            ' ' + sourceAttrName + '="' + escapeHTML(resolved, true) + '"'
+        }
+      }
+      output += '>'
+
+      if (!PREFLIGHT_VOID_TAGS.has(asciiLowercase(localName))) {
+        const firstChild = getFirstChild(element)
+        if (!firstChild) {
+          output += '</' + localName + '>'
+        } else if (
+          reliableSiblings &&
+          getNodeType(firstChild) === TEXT_NODE &&
+          getNextSibling(firstChild) === null
+        ) {
+          visitedNodes++
+          if (visitedNodes > config.maxDOMNodes) return null
+          const text = getNodeValue(firstChild)
+          if (text) output += escapeHTML(text, false)
+          output += '</' + localName + '>'
+        } else {
+          stack.push({
+            ...createChildCursorFromFirst(element, firstChild),
+            depth: frame.depth + 1,
+            closingTag: '</' + localName + '>',
+          })
+        }
+      }
+    } else if (nodeType === TEXT_NODE) {
+      const text = getNodeValue(child)
+      if (text) {
+        output += escapeHTML(text, false)
+      }
+    }
+  }
+
+  return output
+}
+
+/**
+ * Sanitize a DOM subtree in place. Used for returned hook fragments (preserving
+ * node identity and listeners) and detached policies that rely on runtime
+ * serialization (custom elements, raw-text, and legacy void tags).
  */
 function sanitizeNodeInPlace(
   node: Node,
@@ -955,12 +1129,18 @@ function sanitizeNodeInPlace(
         continue
       }
       const attributes = getElementAttributes(element)
-      if (isCustomizedBuiltIn(element, attributes, config)) {
+      if (
+        isCustomizedBuiltIn(
+          element,
+          getAttributeMapLength(attributes),
+          config
+        )
+      ) {
         removeNode(element)
         continue
       }
 
-      if (!policy.allowedTags.has(tagName)) {
+      if (config.stripTags || !policy.allowedTags.has(tagName)) {
         if (config.stripTags || config.keepTextContent) {
           const promoted = buildSanitizedFragment(
             element,
@@ -983,24 +1163,6 @@ function sanitizeNodeInPlace(
         continue
       }
 
-      if (config.stripTags) {
-        const promoted = buildSanitizedFragment(
-          element,
-          policy,
-          undefined,
-          getOwnerDocument(element),
-          budget,
-          frame.depth + 1
-        )
-        if (!promoted) return false
-
-        const parent = getParentNode(element)
-        if (parent) {
-          insertBeforeNode(parent, promoted, element)
-          removeNode(element)
-        }
-        continue
-      }
       sanitizeAttributes(element, tagName, policy, undefined, attributes)
       stack.push({
         ...createChildCursor(element),
@@ -1072,7 +1234,13 @@ function buildSanitizedFragment(
         continue
       }
       const attributes = getElementAttributes(element)
-      if (isCustomizedBuiltIn(element, attributes, config)) {
+      if (
+        isCustomizedBuiltIn(
+          element,
+          getAttributeMapLength(attributes),
+          config
+        )
+      ) {
         removeNode(element)
         continue
       }
@@ -1178,22 +1346,21 @@ function sanitizeAttribute(
     }
   }
 
-  const validation = validateAttributeNormalized(
+  const resolved = resolveAttributeValueNormalized(
     tagName,
     attrName,
     attrValue,
-    config.allowedAttributes,
     config,
     policy.attributes
   )
 
-  if (!validation.allowed) {
+  if (resolved === null) {
     removeElementAttribute(element, sourceAttrName)
     return true
   }
 
-  if (validation.sanitizedValue !== undefined) {
-    setElementAttribute(element, sourceAttrName, validation.sanitizedValue)
+  if (resolved !== attrValue) {
+    setElementAttribute(element, sourceAttrName, resolved)
   }
   return false
 }

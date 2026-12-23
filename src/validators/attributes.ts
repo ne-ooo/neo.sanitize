@@ -19,7 +19,6 @@ import {
   ALLOWED_PROTOCOLS,
 } from '../utils/constants.js'
 import { isSafeURLAttributeValueNormalized } from './protocols.js'
-import { validateDomClobbering } from './dom-clobbering.js'
 import { validateStyleAttribute } from './css.js'
 
 const FORBIDDEN_ATTRIBUTE_SET = new Set(FORBIDDEN_ATTRIBUTES)
@@ -209,11 +208,11 @@ function isAttributeAllowedNormalized(
     return true
   }
 
-  const allowedForTag = policy?.allowedAttributes.get(tagName) ?? (
-    Object.prototype.hasOwnProperty.call(allowedAttributes, tagName)
+  const allowedForTag = policy
+    ? policy.allowedAttributes.get(tagName)
+    : Object.prototype.hasOwnProperty.call(allowedAttributes, tagName)
       ? allowedAttributes[tagName]
       : undefined
-  )
   if (!allowedForTag) return false
 
   return collectionHas(allowedForTag, attrName)
@@ -296,6 +295,52 @@ export function validateAttribute(
 }
 
 /**
+ * Validate an already-normalized attribute without allocating a result object.
+ * Returns null when rejected, or the final (possibly sanitized) attribute value.
+ */
+export function resolveAttributeValueNormalized(
+  tagName: string,
+  normalized: string,
+  attrValue: string,
+  options: Partial<SanitizeOptions>,
+  policy: AttributeValidationPolicy
+): string | null {
+  if (
+    isForbiddenAttributeNormalized(normalized, policy.forbiddenAttributes) ||
+    !isAttributeAllowedNormalized(
+      tagName,
+      normalized,
+      DEFAULT_ALLOWED_ATTRIBUTES,
+      options,
+      policy,
+      false
+    ) ||
+    (options.preventDOMClobbering &&
+      (normalized === 'id' || normalized === 'name')) ||
+    (URL_ATTRIBUTE_SET.has(normalized) &&
+      !isSafeURLAttributeValueNormalized(
+        normalized,
+        attrValue,
+        policy.allowedProtocols
+      ))
+  ) {
+    return null
+  }
+
+  if (normalized === 'style') {
+    const styleValidation = validateStyleAttribute(attrValue, {
+      allowStyleAttribute: options.allowStyleAttribute ?? false,
+      strictCSSValidation: options.strictCSSValidation ?? false,
+    })
+    return styleValidation.allowed
+      ? (styleValidation.sanitizedValue ?? attrValue)
+      : null
+  }
+
+  return attrValue
+}
+
+/**
  * Validate an attribute whose name is already normalized.
  */
 export function validateAttributeNormalized(
@@ -306,28 +351,26 @@ export function validateAttributeNormalized(
   options: Partial<SanitizeOptions> = {},
   policy?: AttributeValidationPolicy
 ): AttributeValidationResult {
+  const reject = (reason: string): AttributeValidationResult => ({
+    allowed: false,
+    attrName: normalized,
+    attrValue,
+    reason,
+  })
 
-  // Check if forbidden (event handlers, formaction, etc.)
   if (
     isForbiddenAttributeNormalized(
       normalized,
       policy?.forbiddenAttributes ?? options.forbiddenAttributes ?? FORBIDDEN_ATTRIBUTE_SET
     )
   ) {
-    return {
-      allowed: false,
-      attrName: normalized,
-      attrValue,
-      // BUG-7 fix: isEventHandler() checks FORBIDDEN_ATTRIBUTES first, so non-event-handler
-      // forbidden attributes like `formaction` incorrectly get "Event handler attribute" reason.
-      // Use EVENT_HANDLER_REGEX directly to distinguish true event handlers from other forbidden attrs.
-      reason: EVENT_HANDLER_REGEX.test(normalized)
+    return reject(
+      EVENT_HANDLER_REGEX.test(normalized)
         ? `Event handler attribute: ${normalized}`
-        : `Forbidden attribute: ${normalized}`,
-    }
+        : `Forbidden attribute: ${normalized}`
+    )
   }
 
-  // Check if allowed for this tag
   if (
     !isAttributeAllowedNormalized(
       tagName,
@@ -338,52 +381,29 @@ export function validateAttributeNormalized(
       false
     )
   ) {
-    return {
-      allowed: false,
-      attrName: normalized,
-      attrValue,
-      reason: `Attribute not allowed for tag <${tagName}>: ${normalized}`,
-    }
+    return reject(`Attribute not allowed for tag <${tagName}>: ${normalized}`)
   }
 
-  // Check for DOM clobbering (id/name attributes that shadow DOM APIs)
-  // preventDOMClobbering=true means we prevent it (allowDomClobbering=false)
-  // preventDOMClobbering=false (default) means we allow it (allowDomClobbering=true)
-  const domClobberingResult = validateDomClobbering(
-    tagName,
-    normalized,
-    attrValue,
-    !(options.preventDOMClobbering ?? false)  // Invert: prevent=true → allow=false
-  )
-
-  if (!domClobberingResult.allowed) {
-    return {
-      allowed: false,
-      attrName: normalized,
-      attrValue,
-      reason: domClobberingResult.reason ?? 'DOM clobbering detected',
-    }
+  if (
+    options.preventDOMClobbering &&
+    (normalized === 'id' || normalized === 'name')
+  ) {
+    return reject(
+      `DOM clobbering prevention removes ${normalized}="${attrValue}" from <${tagName}>`
+    )
   }
 
-  // Validate URL protocols for URL attributes
-  if (URL_ATTRIBUTE_SET.has(normalized)) {
-    const urlSafe = isSafeURLAttributeValueNormalized(
+  if (
+    URL_ATTRIBUTE_SET.has(normalized) &&
+    !isSafeURLAttributeValueNormalized(
       normalized,
       attrValue,
       policy?.allowedProtocols ?? options.allowedProtocols
     )
-
-    if (!urlSafe) {
-      return {
-        allowed: false,
-        attrName: normalized,
-        attrValue,
-        reason: `Dangerous URL protocol in attribute ${normalized}`,
-      }
-    }
+  ) {
+    return reject(`Dangerous URL protocol in attribute ${normalized}`)
   }
 
-  // Validate style attribute (CSS injection prevention)
   if (normalized === 'style') {
     const styleValidation = validateStyleAttribute(attrValue, {
       allowStyleAttribute: options.allowStyleAttribute ?? false,
@@ -391,15 +411,9 @@ export function validateAttributeNormalized(
     })
 
     if (!styleValidation.allowed) {
-      return {
-        allowed: false,
-        attrName: normalized,
-        attrValue,
-        reason: styleValidation.reason ?? 'Dangerous CSS detected',
-      }
+      return reject(styleValidation.reason ?? 'Dangerous CSS detected')
     }
 
-    // Return sanitized CSS if it was modified
     if (styleValidation.sanitizedValue && styleValidation.sanitizedValue !== attrValue) {
       return {
         allowed: true,
@@ -410,7 +424,6 @@ export function validateAttributeNormalized(
     }
   }
 
-  // Attribute is allowed
   return {
     allowed: true,
     attrName: normalized,

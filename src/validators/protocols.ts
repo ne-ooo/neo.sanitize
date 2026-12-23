@@ -20,8 +20,8 @@ function collectionHas(collection: ProtocolCollection, value: string): boolean {
   return 'has' in collection ? collection.has(value) : collection.includes(value)
 }
 
-function isASCIIWhitespace(character: string): boolean {
-  return character === ' ' || character === '\t' || character === '\n' || character === '\f' || character === '\r'
+function isASCIIWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 12 || code === 13
 }
 
 function isSafeCommaSeparatedURLList(
@@ -30,24 +30,39 @@ function isSafeCommaSeparatedURLList(
 ): boolean {
   let candidateStart = 0
   let foundCandidate = false
+  const len = value.length
 
-  for (let index = 0; index <= value.length; index++) {
-    if (index < value.length && value[index] !== ',') continue
+  for (let index = 0; index <= len; index++) {
+    if (index < len && value.charCodeAt(index) !== 44) continue
 
-    const candidate = value.slice(candidateStart, index).trim()
+    let start = candidateStart
+    let end = index
     candidateStart = index + 1
-    if (!candidate) continue
+    while (start < end && isASCIIWhitespaceCode(value.charCodeAt(start))) start++
+    while (end > start && isASCIIWhitespaceCode(value.charCodeAt(end - 1))) end--
+    if (start === end) continue
+
+    const trimmed =
+      start === 0 && end === len ? value.trim() : value.slice(start, end).trim()
+    if (!trimmed) continue
 
     foundCandidate = true
     let urlEnd = 0
     while (
-      urlEnd < candidate.length &&
-      !isASCIIWhitespace(candidate[urlEnd] ?? '')
+      urlEnd < trimmed.length &&
+      !isASCIIWhitespaceCode(trimmed.charCodeAt(urlEnd))
     ) {
       urlEnd++
     }
 
-    if (!isSafeURL(candidate.slice(0, urlEnd), allowedProtocols)) return false
+    if (
+      !isSafeURL(
+        urlEnd === trimmed.length ? trimmed : trimmed.slice(0, urlEnd),
+        allowedProtocols
+      )
+    ) {
+      return false
+    }
   }
 
   return foundCandidate || value.trim() === ''
@@ -59,10 +74,10 @@ function isSafeWhitespaceSeparatedURLList(
 ): boolean {
   let candidateStart = -1
   let foundCandidate = false
+  const len = value.length
 
-  for (let index = 0; index <= value.length; index++) {
-    const character = value[index]
-    if (character !== undefined && !isASCIIWhitespace(character)) {
+  for (let index = 0; index <= len; index++) {
+    if (index < len && !isASCIIWhitespaceCode(value.charCodeAt(index))) {
       if (candidateStart === -1) candidateStart = index
       continue
     }

@@ -319,6 +319,48 @@ describe('validateAttribute', () => {
     const result = validateAttribute('a', 'href', '/path/to/page')
     expect(result.allowed).toBe(true)
   })
+
+  it('blocks id and name when preventDOMClobbering is enabled', () => {
+    const idResult = validateAttribute('div', 'id', 'createElement', undefined, {
+      allowIdAttribute: true,
+      preventDOMClobbering: true,
+    })
+    expect(idResult.allowed).toBe(false)
+    expect(idResult.reason).toBe(
+      'DOM clobbering prevention removes id="createElement" from <div>'
+    )
+
+    const nameResult = validateAttribute(
+      'a',
+      'name',
+      'submit',
+      { a: ['name'] },
+      { preventDOMClobbering: true }
+    )
+    expect(nameResult.allowed).toBe(false)
+    expect(nameResult.reason).toBe(
+      'DOM clobbering prevention removes name="submit" from <a>'
+    )
+  })
+
+  it('validates and sanitizes style attributes when allowed', () => {
+    const blocked = validateAttribute('p', 'style', 'width: expression(alert(1))', undefined, {
+      allowStyleAttribute: true,
+    })
+    expect(blocked.allowed).toBe(false)
+
+    const sanitized = validateAttribute('p', 'style', 'color: red; behavior: url(x.htc)', undefined, {
+      allowStyleAttribute: true,
+    })
+    expect(sanitized.allowed).toBe(true)
+    expect(sanitized.sanitizedValue).toBe('color: red')
+
+    const unchanged = validateAttribute('p', 'style', 'color: red', undefined, {
+      allowStyleAttribute: true,
+    })
+    expect(unchanged.allowed).toBe(true)
+    expect(unchanged.sanitizedValue).toBeUndefined()
+  })
 })
 
 describe('filterAllowedAttributes', () => {

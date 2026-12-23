@@ -357,6 +357,28 @@ describe('Hooks System', () => {
       expect(retained?.querySelector('p')?.textContent).toBe('Safe')
     })
 
+    it('preserves fragment identity and event listeners when returnString is false', () => {
+      let clicked = 0
+      let hookFragment: DocumentFragment | undefined
+      const result = sanitize('<p>Click</p>', {
+        returnString: false,
+        hooks: {
+          afterSanitize(fragment) {
+            hookFragment = fragment
+            const paragraph = fragment.querySelector('p')
+            paragraph?.addEventListener('click', () => {
+              clicked++
+            })
+            return fragment
+          },
+        },
+      })
+
+      expect(result).toBe(hookFragment)
+      result.querySelector('p')?.dispatchEvent(new Event('click'))
+      expect(clicked).toBe(1)
+    })
+
     it('should work with returnString option', () => {
       const hooks: SanitizeHooks = {
         afterSanitize(fragment) {

@@ -29,6 +29,7 @@ import type { TrustedHTMLAdapter } from '../utils/trusted-types.js'
 interface CapturedParser {
   parser: DOMParserLike
   parseFromString: Function
+  inertDocument?: Document
 }
 
 const PARSER_CACHE = new WeakMap<DOMRuntime['DOMParser'], CapturedParser>()
@@ -165,20 +166,33 @@ export function parseHTMLContextWithRuntime(
   html: string,
   dom: DOMRuntime,
   insertionContext: HTMLInsertionContext = 'body',
-  trustedHTML?: TrustedHTMLAdapter
+  trustedHTML?: TrustedHTMLAdapter,
+  reuseInertDocument = false
 ): HTMLElement {
   const context = resolveInsertionContext(insertionContext, 'body')
-  const parsedDocument = parseDocumentWithRuntime(
-    trustedHTML ? trustedHTML.createHTML('') : '',
-    dom
-  )
-  const source =
-    context === 'body'
-      ? (getDocumentBody(parsedDocument) as HTMLBodyElement)
-      : createElement(parsedDocument, context)
+  let source: HTMLElement
+  if (reuseInertDocument && !trustedHTML) {
+    let captured = PARSER_CACHE.get(dom.DOMParser)
+    let inertDocument = captured?.inertDocument
+    if (!inertDocument || inertDocument === dom.document) {
+      inertDocument = parseDocumentWithRuntime('', dom)
+      captured = PARSER_CACHE.get(dom.DOMParser)
+      if (captured) captured.inertDocument = inertDocument
+    }
+    source = createElement(inertDocument, context)
+  } else {
+    const parsedDocument = parseDocumentWithRuntime(
+      trustedHTML ? trustedHTML.createHTML('') : '',
+      dom
+    )
+    source =
+      context === 'body'
+        ? (getDocumentBody(parsedDocument) as HTMLBodyElement)
+        : createElement(parsedDocument, context)
+  }
 
   setElementHTML(source, trustedHTML ? trustedHTML.createHTML(html) : html)
-  return source as HTMLElement
+  return source
 }
 
 /**
@@ -238,23 +252,6 @@ export function serializeHTML(fragment: DocumentFragment): string {
   return withDOMIntrinsics(ownerDocument, () => {
     const container = createElement(ownerDocument, 'div')
     appendNode(container, cloneDOMNode(fragment, true))
-    return getElementHTML(container)
-  })
-}
-
-/**
- * Serialize a final result without cloning a fragment that will be discarded.
- */
-export function consumeAndSerializeHTML(fragment: DocumentFragment): string {
-  const ownerDocument = getOwnerDocument(fragment)
-
-  if (!ownerDocument) {
-    throw new Error('@lpm.dev/neo.sanitize: Cannot serialize a fragment without an owner document.')
-  }
-
-  return withDOMIntrinsics(ownerDocument, () => {
-    const container = createElement(ownerDocument, 'div')
-    appendNode(container, fragment)
     return getElementHTML(container)
   })
 }

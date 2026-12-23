@@ -30,6 +30,7 @@ interface DOMIntrinsics {
   namespaceURI: Function
   nextSibling: Function
   nodeType: Function
+  nodeValue: Function | undefined
   ownerDocument: Function
   parentNode: Function
   removeAttribute: Function
@@ -43,11 +44,11 @@ const NO_ARGUMENTS: [] = []
 const DOM_INTRINSICS_CACHE = new WeakMap<object, DOMIntrinsics>()
 let activeDOMIntrinsics: DOMIntrinsics | undefined
 
-function capturePrototypeFunction(
+function findPrototypeFunction(
   target: object,
   property: PropertyKey,
   kind: 'get' | 'set' | 'method'
-): Function {
+): Function | undefined {
   let prototype = Object.getPrototypeOf(target) as object | null
 
   while (prototype) {
@@ -67,6 +68,17 @@ function capturePrototypeFunction(
     if (typeof own === 'function') return own
   }
 
+  return undefined
+}
+
+function capturePrototypeFunction(
+  target: object,
+  property: PropertyKey,
+  kind: 'get' | 'set' | 'method'
+): Function {
+  const operation = findPrototypeFunction(target, property, kind)
+  if (operation) return operation
+
   throw new TypeError(
     `DOM ${kind === 'method' ? 'method' : 'property'} ${String(property)} is not available.`
   )
@@ -81,36 +93,52 @@ export function captureDOMMethod(
 }
 
 function captureDOMIntrinsics(document: Document): DOMIntrinsics {
-  const createElement = capturePrototypeFunction(
-    document,
-    'createElement',
-    'method'
-  )
+  const get = (target: object, property: PropertyKey): Function =>
+    capturePrototypeFunction(target, property, 'get')
+  const method = (target: object, property: PropertyKey): Function =>
+    capturePrototypeFunction(target, property, 'method')
+
+  const createElement = method(document, 'createElement')
   const element = APPLY(createElement, document, ['div']) as HTMLElement
-  const appendChild = capturePrototypeFunction(element, 'appendChild', 'method')
-  const attributes = capturePrototypeFunction(element, 'attributes', 'get')
-  const childNodes = capturePrototypeFunction(element, 'childNodes', 'get')
-  const firstChild = capturePrototypeFunction(element, 'firstChild', 'get')
-  const lastChild = capturePrototypeFunction(element, 'lastChild', 'get')
-  const nextSibling = capturePrototypeFunction(element, 'nextSibling', 'get')
-  const setAttribute = capturePrototypeFunction(element, 'setAttribute', 'method')
+  const appendChild = method(element, 'appendChild')
+  const attributes = get(element, 'attributes')
+  const childNodes = get(element, 'childNodes')
+  const firstChild = get(element, 'firstChild')
+  const lastChild = get(element, 'lastChild')
+  const nextSibling = get(element, 'nextSibling')
+  const setAttribute = method(element, 'setAttribute')
   APPLY(setAttribute, element, ['data-neo-intrinsics', 'probe'])
   const attributeMap = APPLY(
     attributes,
     element,
     NO_ARGUMENTS
   ) as NamedNodeMap
-  const attributesItem = capturePrototypeFunction(
-    attributeMap,
-    'item',
-    'method'
-  )
+  const attributesItem = method(attributeMap, 'item')
   const probeAttribute = APPLY(attributesItem, attributeMap, [0]) as Attr | null
   if (!probeAttribute) {
     throw new TypeError('DOM attributes are not available.')
   }
   const firstProbe = APPLY(createElement, document, ['i']) as HTMLElement
   const secondProbe = APPLY(createElement, document, ['b']) as HTMLElement
+  let nodeValue: Function | undefined
+  const createTextNode = findPrototypeFunction(
+    document,
+    'createTextNode',
+    'method'
+  )
+  if (createTextNode) {
+    try {
+      const probeText = APPLY(createTextNode, document, ['a']) as unknown
+      if (typeof probeText === 'object' && probeText !== null) {
+        const candidate = findPrototypeFunction(probeText, 'nodeValue', 'get')
+        if (candidate && APPLY(candidate, probeText, NO_ARGUMENTS) === 'a') {
+          nodeValue = candidate
+        }
+      }
+    } catch {
+      nodeValue = undefined
+    }
+  }
   APPLY(appendChild, element, [firstProbe])
   APPLY(appendChild, element, [secondProbe])
   const reliableNextSibling =
@@ -121,36 +149,33 @@ function captureDOMIntrinsics(document: Document): DOMIntrinsics {
 
   return Object.freeze({
     appendChild,
-    attributeName: capturePrototypeFunction(probeAttribute, 'name', 'get'),
-    attributeValue: capturePrototypeFunction(probeAttribute, 'value', 'get'),
+    attributeName: get(probeAttribute, 'name'),
+    attributeValue: get(probeAttribute, 'value'),
     attributes,
     attributesItem,
-    attributesLength: capturePrototypeFunction(attributeMap, 'length', 'get'),
-    body: capturePrototypeFunction(document, 'body', 'get'),
+    attributesLength: get(attributeMap, 'length'),
+    body: get(document, 'body'),
     childNodes,
-    childNodesItem: capturePrototypeFunction(childNodeList, 'item', 'method'),
-    childNodesLength: capturePrototypeFunction(childNodeList, 'length', 'get'),
-    cloneNode: capturePrototypeFunction(element, 'cloneNode', 'method'),
-    createDocumentFragment: capturePrototypeFunction(
-      document,
-      'createDocumentFragment',
-      'method'
-    ),
+    childNodesItem: method(childNodeList, 'item'),
+    childNodesLength: get(childNodeList, 'length'),
+    cloneNode: method(element, 'cloneNode'),
+    createDocumentFragment: method(document, 'createDocumentFragment'),
     createElement,
     firstChild,
-    hasAttribute: capturePrototypeFunction(element, 'hasAttribute', 'method'),
-    innerHTMLGet: capturePrototypeFunction(element, 'innerHTML', 'get'),
+    hasAttribute: method(element, 'hasAttribute'),
+    innerHTMLGet: get(element, 'innerHTML'),
     innerHTMLSet: capturePrototypeFunction(element, 'innerHTML', 'set'),
-    insertBefore: capturePrototypeFunction(element, 'insertBefore', 'method'),
+    insertBefore: method(element, 'insertBefore'),
     lastChild,
-    localName: capturePrototypeFunction(element, 'localName', 'get'),
-    namespaceURI: capturePrototypeFunction(element, 'namespaceURI', 'get'),
+    localName: get(element, 'localName'),
+    namespaceURI: get(element, 'namespaceURI'),
     nextSibling,
-    nodeType: capturePrototypeFunction(element, 'nodeType', 'get'),
-    ownerDocument: capturePrototypeFunction(element, 'ownerDocument', 'get'),
-    parentNode: capturePrototypeFunction(element, 'parentNode', 'get'),
-    removeAttribute: capturePrototypeFunction(element, 'removeAttribute', 'method'),
-    removeChild: capturePrototypeFunction(element, 'removeChild', 'method'),
+    nodeType: get(element, 'nodeType'),
+    nodeValue,
+    ownerDocument: get(element, 'ownerDocument'),
+    parentNode: get(element, 'parentNode'),
+    removeAttribute: method(element, 'removeAttribute'),
+    removeChild: method(element, 'removeChild'),
     reliableNextSibling,
     setAttribute,
   })
@@ -229,204 +254,173 @@ export function callDOMMethod<T>(
   unavailableDOMMethod(methodName)
 }
 
+function getIntrinsic<T>(
+  getter: Function | undefined,
+  target: object,
+  property: PropertyKey
+): T {
+  return getter
+    ? (APPLY(getter, target, NO_ARGUMENTS) as T)
+    : readDOMProperty<T>(target, property)
+}
+
+function getColdIntrinsic<T>(
+  key: keyof DOMIntrinsics,
+  target: object
+): T {
+  return getIntrinsic(
+    activeDOMIntrinsics?.[key] as Function | undefined,
+    target,
+    key
+  )
+}
+
+function callIntrinsic<T>(
+  method: Function | undefined,
+  target: object,
+  property: PropertyKey,
+  args: unknown[]
+): T {
+  return method
+    ? (APPLY(method, target, args) as T)
+    : callDOMMethod<T>(target, property, args)
+}
+
+function callColdIntrinsic<T>(
+  key: keyof DOMIntrinsics,
+  target: object,
+  args: unknown[]
+): T {
+  return callIntrinsic(
+    activeDOMIntrinsics?.[key] as Function | undefined,
+    target,
+    key,
+    args
+  )
+}
+
 export function getFirstChild(node: Node): ChildNode | null {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.firstChild, node, NO_ARGUMENTS) as ChildNode | null
-  }
-  return readDOMProperty<ChildNode | null>(node, 'firstChild')
+  return getIntrinsic(activeDOMIntrinsics?.firstChild, node, 'firstChild')
 }
 
 export function getNextSibling(node: Node): ChildNode | null {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.nextSibling, node, NO_ARGUMENTS) as ChildNode | null
-  }
-  return readDOMProperty<ChildNode | null>(node, 'nextSibling')
+  return getIntrinsic(activeDOMIntrinsics?.nextSibling, node, 'nextSibling')
 }
 
 export function getLastChild(node: Node): ChildNode | null {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.lastChild, node, NO_ARGUMENTS) as ChildNode | null
-  }
-  return readDOMProperty<ChildNode | null>(node, 'lastChild')
+  return getColdIntrinsic('lastChild', node)
 }
 
 export function getChildNodes(node: Node): NodeListOf<ChildNode> {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.childNodes, node, NO_ARGUMENTS) as NodeListOf<ChildNode>
-  }
-  return readDOMProperty<NodeListOf<ChildNode>>(node, 'childNodes')
+  return getColdIntrinsic('childNodes', node)
 }
 
 export function copyChildNodes(nodes: NodeListOf<ChildNode>): ChildNode[] {
   const copy: ChildNode[] = []
-  const length = activeDOMIntrinsics
-    ? (APPLY(
-        activeDOMIntrinsics.childNodesLength,
-        nodes,
-        NO_ARGUMENTS
-      ) as number)
-    : readDOMProperty<number>(nodes, 'length')
+  const length = getIntrinsic<number>(
+    activeDOMIntrinsics?.childNodesLength,
+    nodes,
+    'length'
+  )
 
   for (let index = 0; index < length; index++) {
-    const child = activeDOMIntrinsics
-      ? (APPLY(activeDOMIntrinsics.childNodesItem, nodes, [index]) as ChildNode | null)
-      : callDOMMethod<ChildNode | null>(nodes, 'item', [index])
+    const child = callIntrinsic<ChildNode | null>(
+      activeDOMIntrinsics?.childNodesItem,
+      nodes,
+      'item',
+      [index]
+    )
     if (child) copy.push(child)
   }
   return copy
 }
 
 export function getNodeType(node: Node): number {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.nodeType, node, NO_ARGUMENTS) as number
-  }
-  return readDOMProperty<number>(node, 'nodeType')
+  return getIntrinsic(activeDOMIntrinsics?.nodeType, node, 'nodeType')
+}
+
+export function getNodeValue(node: Node): string | null {
+  return getIntrinsic(activeDOMIntrinsics?.nodeValue, node, 'nodeValue')
 }
 
 export function getElementLocalName(element: Element): string {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.localName, element, NO_ARGUMENTS) as string
-  }
-  return readDOMProperty<string>(element, 'localName')
+  return getIntrinsic(activeDOMIntrinsics?.localName, element, 'localName')
 }
 
 export function getElementNamespace(element: Element): string | null {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.namespaceURI, element, NO_ARGUMENTS) as string | null
-  }
-  return readDOMProperty<string | null>(element, 'namespaceURI')
+  return getColdIntrinsic('namespaceURI', element)
 }
 
 export function getOwnerDocument(node: Node): Document {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.ownerDocument, node, NO_ARGUMENTS) as Document
-  }
-  return readDOMProperty<Document>(node, 'ownerDocument')
+  return getColdIntrinsic('ownerDocument', node)
 }
 
 export function getDocumentBody(document: Document): HTMLBodyElement | null {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.body, document, NO_ARGUMENTS) as HTMLBodyElement | null
-  }
-  return readDOMProperty<HTMLBodyElement | null>(document, 'body')
+  return getColdIntrinsic('body', document)
 }
 
 export function getElementAttributes(element: Element): NamedNodeMap {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.attributes, element, NO_ARGUMENTS) as NamedNodeMap
-  }
-  return readDOMProperty<NamedNodeMap>(element, 'attributes')
+  return getIntrinsic(activeDOMIntrinsics?.attributes, element, 'attributes')
 }
 
 export function getAttributeMapLength(attributes: NamedNodeMap): number {
-  if (activeDOMIntrinsics) {
-    return APPLY(
-      activeDOMIntrinsics.attributesLength,
-      attributes,
-      NO_ARGUMENTS
-    ) as number
-  }
-  return readDOMProperty<number>(attributes, 'length')
+  return getIntrinsic(
+    activeDOMIntrinsics?.attributesLength,
+    attributes,
+    'length'
+  )
 }
 
 export function getAttributeAt(
   attributes: NamedNodeMap,
   index: number
 ): Attr | null {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.attributesItem, attributes, [index]) as Attr | null
-  }
-  return callDOMMethod<Attr | null>(attributes, 'item', [index])
+  return callIntrinsic(activeDOMIntrinsics?.attributesItem, attributes, 'item', [
+    index,
+  ])
 }
 
 export function getAttributeName(attribute: Attr): string {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.attributeName, attribute, NO_ARGUMENTS) as string
-  }
-  return readDOMProperty<string>(attribute, 'name')
+  return getIntrinsic(activeDOMIntrinsics?.attributeName, attribute, 'name')
 }
 
 export function getAttributeValue(attribute: Attr): string {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.attributeValue, attribute, NO_ARGUMENTS) as string
-  }
-  return readDOMProperty<string>(attribute, 'value')
+  return getIntrinsic(activeDOMIntrinsics?.attributeValue, attribute, 'value')
 }
 
 export function hasElementAttribute(element: Element, name: string): boolean {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.hasAttribute, element, [name]) as boolean
-  }
-  return callDOMMethod<boolean>(element, 'hasAttribute', [name])
+  return callColdIntrinsic('hasAttribute', element, [name])
 }
 
 export function cloneDOMNode<T extends Node>(node: T, deep: boolean): T {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.cloneNode, node, [deep]) as T
-  }
-  return callDOMMethod<T>(node, 'cloneNode', [deep])
+  return callColdIntrinsic('cloneNode', node, [deep])
 }
 
 export function appendNode(parent: Node, node: Node): Node {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.appendChild, parent, [node]) as Node
-  }
-  return callDOMMethod<Node>(parent, 'appendChild', [node])
+  return callColdIntrinsic('appendChild', parent, [node])
 }
 
 export function createDocumentFragment(document: Document): DocumentFragment {
-  if (activeDOMIntrinsics) {
-    return APPLY(
-      activeDOMIntrinsics.createDocumentFragment,
-      document,
-      NO_ARGUMENTS
-    ) as DocumentFragment
-  }
-  return callDOMMethod<DocumentFragment>(document, 'createDocumentFragment', [])
+  return callColdIntrinsic('createDocumentFragment', document, NO_ARGUMENTS)
 }
 
 export function createElement(document: Document, name: string): HTMLElement {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.createElement, document, [
-      name,
-    ]) as HTMLElement
-  }
-  return callDOMMethod<HTMLElement>(document, 'createElement', [name])
+  return callColdIntrinsic('createElement', document, [name])
 }
 
 export function setElementHTML(element: Element, html: string | object): void {
-  if (activeDOMIntrinsics) {
-    APPLY(activeDOMIntrinsics.innerHTMLSet, element, [html])
-    return
-  }
-
-  let prototype = Object.getPrototypeOf(element) as object | null
-
-  while (prototype) {
-    const setter = Object.getOwnPropertyDescriptor(prototype, 'innerHTML')?.set
-    if (setter) {
-      Reflect.apply(setter, element, [html])
-      return
-    }
-    prototype = Object.getPrototypeOf(prototype) as object | null
-  }
-
-  throw new TypeError('DOM innerHTML setter is not available.')
+  const setter =
+    activeDOMIntrinsics?.innerHTMLSet ??
+    capturePrototypeFunction(element, 'innerHTML', 'set')
+  APPLY(setter, element, [html])
 }
 
 export function getElementHTML(element: Element): string {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.innerHTMLGet, element, NO_ARGUMENTS) as string
-  }
-  return readDOMProperty<string>(element, 'innerHTML')
+  return getIntrinsic(activeDOMIntrinsics?.innerHTMLGet, element, 'innerHTML')
 }
 
 export function removeElementAttribute(element: Element, name: string): void {
-  if (activeDOMIntrinsics) {
-    APPLY(activeDOMIntrinsics.removeAttribute, element, [name])
-    return
-  }
-  callDOMMethod<void>(element, 'removeAttribute', [name])
+  callColdIntrinsic<void>('removeAttribute', element, [name])
 }
 
 export function setElementAttribute(
@@ -434,28 +428,17 @@ export function setElementAttribute(
   name: string,
   value: string
 ): void {
-  if (activeDOMIntrinsics) {
-    APPLY(activeDOMIntrinsics.setAttribute, element, [name, value])
-    return
-  }
-  callDOMMethod<void>(element, 'setAttribute', [name, value])
+  callColdIntrinsic<void>('setAttribute', element, [name, value])
 }
 
 export function getParentNode(node: Node): ParentNode | null {
-  if (activeDOMIntrinsics) {
-    return APPLY(activeDOMIntrinsics.parentNode, node, NO_ARGUMENTS) as ParentNode | null
-  }
-  return readDOMProperty<ParentNode | null>(node, 'parentNode')
+  return getColdIntrinsic('parentNode', node)
 }
 
 export function removeNode(node: Node): void {
   const parent = getParentNode(node)
   if (!parent) return
-  if (activeDOMIntrinsics) {
-    APPLY(activeDOMIntrinsics.removeChild, parent, [node])
-    return
-  }
-  callDOMMethod<Node>(parent, 'removeChild', [node])
+  callColdIntrinsic<Node>('removeChild', parent, [node])
 }
 
 export function insertBeforeNode(
@@ -463,9 +446,5 @@ export function insertBeforeNode(
   node: Node,
   reference: Node
 ): void {
-  if (activeDOMIntrinsics) {
-    APPLY(activeDOMIntrinsics.insertBefore, parent, [node, reference])
-    return
-  }
-  callDOMMethod<Node>(parent, 'insertBefore', [node, reference])
+  callColdIntrinsic<void>('insertBefore', parent, [node, reference])
 }

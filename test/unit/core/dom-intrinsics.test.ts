@@ -141,6 +141,15 @@ describe('captured DOM intrinsics', () => {
       expect(
         sanitize('<x-pwn></x-pwn><p onclick=alert(1)>safe</p>', {}, runtime)
       ).toBe('<p>safe</p>')
+      expect(
+        serializeHTML(
+          sanitize(
+            '<x-pwn></x-pwn><p onclick=alert(1)>safe</p>',
+            { returnString: false },
+            runtime
+          )
+        )
+      ).toBe('<p>safe</p>')
     } finally {
       parserPrototype.parseFromString = originalParseFromString
     }
@@ -250,5 +259,58 @@ describe('captured DOM intrinsics', () => {
     }
 
     expect(readsAfterParse).toBeGreaterThan(0)
+  })
+
+  it('keeps using captured text nodeValue after prototype tampering', () => {
+    const { dom, runtime } = createRuntime()
+    expect(sanitize('<p>warm</p>', {}, runtime)).toBe('<p>warm</p>')
+
+    const nodePrototype = dom.window.Node.prototype
+    const originalNodeValue = Object.getOwnPropertyDescriptor(
+      nodePrototype,
+      'nodeValue'
+    )
+    if (!originalNodeValue) throw new Error('nodeValue is unavailable')
+
+    Object.defineProperty(nodePrototype, 'nodeValue', {
+      ...originalNodeValue,
+      get: () => '<script>tampered</script>',
+    })
+
+    try {
+      expect(sanitize('<p>safe</p>', {}, runtime)).toBe('<p>safe</p>')
+      expect(sanitize('<div><p>a</p><span>b</span></div>', {}, runtime)).toBe(
+        '<div><p>a</p><span>b</span></div>'
+      )
+    } finally {
+      Object.defineProperty(nodePrototype, 'nodeValue', originalNodeValue)
+    }
+  })
+
+  it('rejects a cached inert document if a later call passes it as the live document', () => {
+    const domA = new JSDOM('')
+    const domB = new JSDOM('')
+
+    class SharedDocumentParser {
+      parseFromString(): Document {
+        return domB.window.document
+      }
+    }
+
+    expect(
+      sanitize('<p>safe</p>', {}, {
+        document: domA.window.document,
+        DOMParser: SharedDocumentParser,
+      })
+    ).toBe('<p>safe</p>')
+
+    domB.window.document.body.innerHTML = '<p id="sentinel">live</p>'
+    expect(
+      sanitize('<p>injected</p>', {}, {
+        document: domB.window.document,
+        DOMParser: SharedDocumentParser,
+      })
+    ).toBe('')
+    expect(domB.window.document.body.innerHTML).toBe('<p id="sentinel">live</p>')
   })
 })

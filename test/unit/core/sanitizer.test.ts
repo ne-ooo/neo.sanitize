@@ -1,6 +1,6 @@
 import { JSDOM } from 'jsdom'
 import { describe, expect, it } from 'vitest'
-import { compileSanitizeOptions, sanitize } from '../../../src/core/sanitizer.js'
+import { compileSanitizeOptions, sanitize, sanitizeBasic } from '../../../src/core/sanitizer.js'
 import type { DOMRuntime } from '../../../src/types.js'
 
 describe('wrapper removal', () => {
@@ -62,10 +62,10 @@ describe('wrapper removal', () => {
       dom.window.Node.prototype.insertBefore = originalInsertBefore
     }
 
-    expect(insertionCount).toBe(1)
+    expect(insertionCount).toBe(0)
   })
 
-  it('rebuilds only the denied subtree', () => {
+  it('serializes denied subtrees without cloning nodes', () => {
     const dom = new JSDOM('')
     const runtime: DOMRuntime = {
       document: dom.window.document,
@@ -89,7 +89,7 @@ describe('wrapper removal', () => {
       dom.window.Node.prototype.cloneNode = originalCloneNode
     }
 
-    expect(cloneCount).toBe(2)
+    expect(cloneCount).toBe(0)
   })
 })
 
@@ -395,5 +395,116 @@ describe('resource limits', () => {
     const html = `${'<div>'.repeat(depth)}safe${'</div>'.repeat(depth)}`
     const result = sanitize(html, { returnString: false })
     expect((result as DocumentFragment).textContent).toBe('safe')
+  })
+
+  it('enforces maxDOMNodes across single-text-child elements on the direct string path', () => {
+    expect(sanitize('<p>a</p><p>b</p>', { maxDOMNodes: 4 })).toBe('<p>a</p><p>b</p>')
+    expect(sanitize('<p>a</p><p>b</p>', { maxDOMNodes: 3 })).toBe('')
+  })
+})
+
+describe('direct HTML serialization parity', () => {
+  it('escapes text nodes and attribute values per current WHATWG HTML §13.3', () => {
+    expect(
+      sanitize('<p title="a &amp; b &lt; c &gt; d &quot; e &#160; f">x &amp; &lt; &gt; " &#160; y</p>', {
+        allowedAttributes: { p: ['title'] },
+      })
+    ).toBe('<p title="a &amp; b &lt; c &gt; d &quot; e &nbsp; f">x &amp; &lt; &gt; " &nbsp; y</p>')
+  })
+
+  it('serializes void elements, empty elements, and explicitly allowed raw-text elements', () => {
+    expect(
+      sanitize('<p></p><br><hr><img src="https://example.com/a.png" alt="a&amp;b">')
+    ).toBe('<p></p><br><hr><img src="https://example.com/a.png" alt="a&amp;b">')
+
+    expect(
+      sanitize('<wbr><xmp>a < b & "c"</xmp><noembed>x < y</noembed>', {
+        allowedTags: ['wbr', 'xmp', 'noembed'],
+      })
+    ).toBe('<wbr><xmp>a < b & "c"</xmp><noembed>x < y</noembed>')
+  })
+
+  it('preserves non-ASCII localName casing and avoids void-tag folding on Kelvin sign', () => {
+    expect(
+      sanitize('<x\u212a>kelvin</x\u212a>', {
+        allowedTags: ['xk'],
+      })
+    ).toBe('<x\u212a>kelvin</x\u212a>')
+
+    expect(
+      sanitize('<trac\u212a>hello</trac\u212a><p>after</p>', {
+        allowedTags: ['track', 'p'],
+      })
+    ).toBe('<trac\u212a>hello</trac\u212a><p>after</p>')
+
+    // Child text of <tracK> must still count toward maxDOMNodes
+    expect(
+      sanitize('<trac\u212a>hello</trac\u212a><p>after</p>', {
+        allowedTags: ['track', 'p'],
+        maxDOMNodes: 3,
+      })
+    ).toBe('')
+  })
+
+  it('keeps customized built-in output consistent between direct and hook paths', () => {
+    const direct = sanitize('<font is="x-y">t</font>', {
+      allowedTags: ['font'],
+      allowCustomElements: true,
+    })
+    const withHook = sanitize('<font is="x-y">t</font>', {
+      allowedTags: ['font'],
+      allowCustomElements: true,
+      hooks: { onElement: () => true },
+    })
+    expect(direct).toBe(withHook)
+  })
+
+  it('does not invoke registered custom element constructors on detached string sanitization', () => {
+    const dom = new JSDOM('')
+    let callbacks = 0
+    class CounterElement extends dom.window.HTMLElement {
+      static observedAttributes = ['title']
+      attributeChangedCallback(_name: string, _old: string | null, value: string | null): void {
+        callbacks++
+        this.textContent = value ?? ''
+      }
+    }
+    dom.window.customElements.define('my-counter', CounterElement)
+
+    const result = sanitize(
+      '<my-counter title="5">one</my-counter>',
+      {
+        allowCustomElements: true,
+        allowedTags: ['my-counter'],
+        allowedAttributes: { 'my-counter': ['title'] },
+      },
+      {
+        document: dom.window.document,
+        DOMParser: dom.window.DOMParser,
+      }
+    )
+
+    expect(callbacks).toBe(0)
+    expect(result).toBe('<my-counter title="5">one</my-counter>')
+  })
+
+  it('does not fall back to default attributes for omitted tags in custom allowlists', () => {
+    expect(
+      sanitize(
+        '<a href="https://example.com" title="t">x</a><img src="https://example.com/a.png" alt="caption">',
+        { allowedTags: ['a', 'img'], allowedAttributes: {} }
+      )
+    ).toBe('<a>x</a><img>')
+
+    expect(
+      sanitize(
+        '<p title="ok"><img src="https://example.com/a.png" alt="caption"></p>',
+        { allowedTags: ['p', 'img'], allowedAttributes: { p: ['title'] } }
+      )
+    ).toBe('<p title="ok"><img></p>')
+
+    expect(sanitizeBasic('<code class="sample">hello</code>')).toBe(
+      '<code>hello</code>'
+    )
   })
 })

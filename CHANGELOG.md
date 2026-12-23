@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security
+
+- Direct string serialization (hook-free, non-mXSS policies without custom elements or raw-text/legacy-void tags) now escapes `<` and `>` inside attribute values per current WHATWG HTML §13.3 mXSS hardening. Paths that delegate to runtime `innerHTML` serialization continue to match the active DOM runtime while producing identical parsed DOM structures.
+
+### Performance
+
+- Hook-free, non-mXSS string sanitization (for policies without custom elements or raw-text/legacy-void tags) now serializes directly from the detached parsed DOM without mutating, cloning, or re-serializing through runtime `innerHTML`, eliminating denied-wrapper cloning overhead (measured ~1.3×–1.8× faster than DOMPurify across the JSDOM benchmark workloads).
+- Reused a cached detached inert `Document` per `DOMParser` on the direct string path while creating a fresh detached container element for each parse and still rejecting live-document parsers.
+- Added an internal attribute resolver on the hot sanitization path to avoid validation result object allocations for non-style attributes, and dropped unused `dom-clobbering` table imports from the attribute validator entry.
+- Optimized the raw markup depth preflight and URL-list scanners to use character-code checks and avoid allocating for already-lowercase ASCII tag names.
+
 ## [1.1.0] - 2026-08-28
 
 This security release expands parser coverage, fail-closed limits, browser testing, Trusted Types integration, and runtime-prototype defenses.
